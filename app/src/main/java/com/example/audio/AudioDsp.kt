@@ -41,23 +41,121 @@ object PcmResampler {
     const val TARGET_ASR_SAMPLE_RATE = 16_000
 
     /**
-     * Resamples mono 16-bit PCM from [inputRate] to [outputRate] using linear interpolation.
+     * Resamples mono 16-bit PCM from [inputRate] to [outputRate].
+     * When downsampling (e.g., 48k -> 16k), applies a windowed box/triangular anti-aliasing
+     * low-pass filter before linear interpolation to suppress high-frequency folding artifacts.
      */
-    fun resample(input: ShortArray, inputLength: Int, inputRate: Int, outputRate: Int = TARGET_ASR_SAMPLE_RATE): ShortArray {
+    fun resample(
+        input: ShortArray,
+        inputLength: Int,
+        inputRate: Int,
+        outputRate: Int = TARGET_ASR_SAMPLE_RATE
+    ): ShortArray {
         if (inputLength <= 0) return ShortArray(0)
         if (inputRate == outputRate) return input.copyOf(inputLength)
+
         val ratio = inputRate.toDouble() / outputRate.toDouble()
         val outLength = max(1, (inputLength / ratio).toInt())
         val output = ShortArray(outLength)
-        for (i in 0 until outLength) {
-            val srcPos = i * ratio
-            val idx = srcPos.toInt()
-            val frac = srcPos - idx
-            val s0 = input[min(idx, inputLength - 1)].toDouble()
-            val s1 = input[min(idx + 1, inputLength - 1)].toDouble()
-            output[i] = (s0 + (s1 - s0) * frac).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+
+        if (inputRate > outputRate) {
+            // Triangle-weighted anti-aliasing kernel spanning ±ratio samples
+            val halfSpan = max(1, ratio.toInt())
+            val maxIdx = inputLength - 1
+            for (i in 0 until outLength) {
+                val center = i * ratio
+                val lo = max(0, center.toInt() - halfSpan)
+                val hi = min(maxIdx, center.toInt() + halfSpan)
+                var weightedSum = 0.0
+                var weightTotal = 0.0
+                for (j in lo..hi) {
+                    val dist = abs(j - center)
+                    val w = max(0.0, 1.0 - dist / (halfSpan + 0.5))
+                    if (w > 0.0) {
+                        weightedSum += input[j] * w
+                        weightTotal += w
+                    }
+                }
+                val sample = if (weightTotal > 0.0) weightedSum / weightTotal else 0.0
+                output[i] = sample.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            }
+        } else {
+            for (i in 0 until outLength) {
+                val srcPos = i * ratio
+                val idx = srcPos.toInt()
+                val frac = srcPos - idx
+                val s0 = input[min(idx, inputLength - 1)].toDouble()
+                val s1 = input[min(idx + 1, inputLength - 1)].toDouble()
+                output[i] = (s0 + (s1 - s0) * frac).toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    .toShort()
+            }
         }
         return output
+    }
+}
+
+/**
+ * Lightweight pure-Kotlin streaming endpoint detector mirroring shengjian-live2d's ASR turn pacing:
+ * - Waits for sustained voiced speech before arming trailing silence finalization.
+ * - Finalizes after [trailingSilenceMs] (default 920 ms) of low energy, or at [maxUtteranceMs] (28 s).
+ * - Suppresses empty clicks/background noise so stray taps never fire bogus LLM requests.
+ */
+class StreamingEndpointDetector(
+    private val speechThresholdRms: Float = 0.022f,
+    private val minSpeechMs: Long = 220L,
+    private val trailingSilenceMs: Long = 920L,
+    private val maxUtteranceMs: Long = 28_000L
+) {
+    private var inSpeech = false
+    private var speechStartMs = 0L
+    private var voicedAccumMs = 0L
+    private var silenceStartMs = -1L
+    private var lastFrameMs = -1L
+
+    fun onFrame(rmsNormalized: Float, nowMs: Long): Boolean {
+        val dtMs = if (lastFrameMs >= 0L) (nowMs - lastFrameMs).coerceIn(0L, 200L) else 20L
+        lastFrameMs = nowMs
+
+        val isVoiced = rmsNormalized >= speechThresholdRms
+        if (isVoiced) {
+            if (!inSpeech) {
+                inSpeech = true
+                speechStartMs = nowMs
+                voicedAccumMs = dtMs
+                silenceStartMs = -1L
+            } else {
+                voicedAccumMs += dtMs
+                silenceStartMs = -1L
+            }
+        } else if (inSpeech) {
+            if (silenceStartMs < 0L) {
+                silenceStartMs = nowMs
+            } else if (voicedAccumMs >= minSpeechMs && (nowMs - silenceStartMs) >= trailingSilenceMs) {
+                reset()
+                return true
+            } else if (voicedAccumMs < minSpeechMs && (nowMs - silenceStartMs) >= 400L) {
+                // Short isolated tap/click — discard silently
+                reset()
+                return false
+            }
+        }
+
+        if (inSpeech && voicedAccumMs >= minSpeechMs && (nowMs - speechStartMs) >= maxUtteranceMs) {
+            reset()
+            return true
+        }
+        return false
+    }
+
+    fun hasActiveSpeech(): Boolean = inSpeech && voicedAccumMs >= minSpeechMs
+
+    fun reset() {
+        inSpeech = false
+        speechStartMs = 0L
+        voicedAccumMs = 0L
+        silenceStartMs = -1L
+        lastFrameMs = -1L
     }
 }
 
@@ -85,7 +183,16 @@ class PreRollRingBuffer(
     }
 
     @Synchronized
-    fun snapshot(): ShortArray {
+    fun snapshotAndClear(): ShortArray {
+        val out = snapshotInternal()
+        clearInternal()
+        return out
+    }
+
+    @Synchronized
+    fun snapshot(): ShortArray = snapshotInternal()
+
+    private fun snapshotInternal(): ShortArray {
         val out = ShortArray(filled)
         val start = if (filled < capacitySamples) 0 else writePos
         for (i in 0 until filled) {
@@ -95,7 +202,9 @@ class PreRollRingBuffer(
     }
 
     @Synchronized
-    fun clear() {
+    fun clear() = clearInternal()
+
+    private fun clearInternal() {
         writePos = 0
         filled = 0
         buffer.fill(0)
@@ -149,12 +258,14 @@ class PlaybackReferenceBuffer {
     fun isPlaying(): Boolean = activePlayback
 }
 
-fun shortArrayToFloatArray(samples: ShortArray): FloatArray {
-    val out = FloatArray(samples.size)
-    for (i in samples.indices) {
-        out[i] = samples[i] / 32768.0f
+fun shortArrayToFloatArray(samples: ShortArray): FloatArray =
+    FloatArray(samples.size).also { shortArrayToFloatArrayInto(samples, it) }
+
+fun shortArrayToFloatArrayInto(samples: ShortArray, target: FloatArray) {
+    val len = min(samples.size, target.size)
+    for (i in 0 until len) {
+        target[i] = samples[i] / 32768.0f
     }
-    return out
 }
 
 fun peakAmplitude(samples: ShortArray, count: Int = samples.size): Float {

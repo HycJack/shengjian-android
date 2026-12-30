@@ -72,6 +72,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.MainUiState
 import com.example.UiMessage
 import com.example.domain.SessionState
@@ -101,6 +102,8 @@ import com.example.ui.theme.SjStopDark
 import com.example.ui.theme.SjSurfaceMuted
 import com.example.ui.theme.SjTint
 import com.example.ui.theme.SjWarmWash
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun CoachScreen(
@@ -115,7 +118,9 @@ fun CoachScreen(
     onOpenHistory: () -> Unit,
     onOpenModelCenter: () -> Unit,
     onOpenSettings: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    micLevelFlow: StateFlow<Float> = remember { MutableStateFlow(0f) },
+    playbackLevelFlow: StateFlow<Float> = remember { MutableStateFlow(0f) }
 ) {
     val surfaceBg = MaterialTheme.colorScheme.background
 
@@ -173,6 +178,8 @@ fun CoachScreen(
                 ) {
                     HeroVoiceStage(
                         uiState = uiState,
+                        micLevelFlow = micLevelFlow,
+                        playbackLevelFlow = playbackLevelFlow,
                         compact = false,
                         onStartVoiceClick = onStartVoiceClick,
                         onStopVoiceClick = onStopVoiceClick,
@@ -208,6 +215,8 @@ fun CoachScreen(
                 ) {
                     HeroVoiceStage(
                         uiState = uiState,
+                        micLevelFlow = micLevelFlow,
+                        playbackLevelFlow = playbackLevelFlow,
                         compact = true,
                         onStartVoiceClick = onStartVoiceClick,
                         onStopVoiceClick = onStopVoiceClick,
@@ -347,6 +356,8 @@ private fun VoiceRoomHeader(
 @Composable
 private fun HeroVoiceStage(
     uiState: MainUiState,
+    micLevelFlow: StateFlow<Float>,
+    playbackLevelFlow: StateFlow<Float>,
     compact: Boolean,
     onStartVoiceClick: () -> Unit,
     onStopVoiceClick: () -> Unit,
@@ -424,8 +435,8 @@ private fun HeroVoiceStage(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            AcousticSilkOrb(
-                audioLevel = if (isSpeaking) uiState.playbackLevel else uiState.micLevel,
+            LiveAcousticSilkOrb(
+                levelFlow = if (isSpeaking) playbackLevelFlow else micLevelFlow,
                 isListening = isListening,
                 isSpeaking = isSpeaking,
                 isThinking = isThinking,
@@ -661,6 +672,24 @@ private fun HeroVoiceStage(
             }
         }
     }
+}
+
+@Composable
+private fun LiveAcousticSilkOrb(
+    levelFlow: StateFlow<Float>,
+    isListening: Boolean,
+    isSpeaking: Boolean,
+    isThinking: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val level by levelFlow.collectAsStateWithLifecycle()
+    AcousticSilkOrb(
+        audioLevel = level,
+        isListening = isListening,
+        isSpeaking = isSpeaking,
+        isThinking = isThinking,
+        modifier = modifier
+    )
 }
 
 @Composable

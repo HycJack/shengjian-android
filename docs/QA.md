@@ -9,17 +9,36 @@
 
 ## 自动化测试范围（本地 JVM + Robolectric SDK 36）
 
-- `OpenAiClientTest`：Base URL 规范化、query 保留、公网 HTTP 阻断、URL 中禁止 API Key、局域网 HTTP 显式开关与 `127.0.0.1` 警告、跨 chunk 单字节拆分 UTF-8 SSE 解析、`reasoning_content` / `reasoning` 忽略、非流式 JSON 回退、401 Key 脱敏、`/models` 解析、协程取消中止请求。
-- `ModelCenterAndSecurityTest`：路径穿越拦截、SHA-256 计算、浮动分支 `main` 拒绝、HuggingFace/ModelScope 独立 URL 构造、缺失镜像明确报错、自动模式按健康度择源、动态语言解析在未实测时不硬编码中英文。
-- `CoachDomainAndAudioTest`：否定保护控制词（“不要停，继续说”）、风格指令（“用英文说/慢一点/别说中文”）、停止/不回复/静音/恢复、`<think>` 与控制协议剥离、儿童/模糊语音澄清、有序切句与语言约束、`GenerationGate` 丢弃旧回调、`BargeInDetector` 过滤敲击/咳嗽/回声并在持续语音下触发、800ms `PreRollRingBuffer` 与 48k→16k `PcmResampler`、配置隔离键。
-- `ExampleRobolectricTest`：应用名、清单资源解析、Room 内存库历史开关与配置隔离。
+- `AsrTtsAndPipelineTest`（14 项）：`AsrModelFileResolver`（兼容 `bilingual-*.onnx` + `bilingual-tokens.txt` 与上游 `encoder-*.onnx` + `tokens.txt`、拒绝残缺目录）、`SherpaOnnxAsrEngine` 无 `.so` 诚实返回 `Unavailable`、`TtsModelFileResolver`（纯 `.gguf` 无 `config.json`、完整目录、`.mtv` 音色与路径穿越拦截）、`NeuTtsEngine` 无 `libneutts_jni.so` 诚实返回 `Unavailable`、`PcmResampler` 48k→16k 抗混叠滤波抑制 12kHz 镜像、`StreamingEndpointDetector`（静默/短敲击/尾静音 920ms/28s 封顶）、`PreRollRingBuffer.snapshotAndClear()`、`shortArrayToFloatArrayInto()`，以及 `AsrStreamCoordinator` 单消费者串行流水线（`start`+`preRoll` 严格先于后续帧、静音尾帧自动 `finishStream`→`onFinal`、原生 `isEndpoint()` 仅在有语音时触发、取消丢弃旧回调、启动失败上报错误）。
+- `OpenAiClientTest`（9 项）：Base URL 规范化、query 保留、公网 HTTP 阻断、URL 中禁止 API Key、局域网 HTTP 显式开关与 `127.0.0.1` 警告、跨 chunk 单字节拆分 UTF-8 SSE 解析、`reasoning_content` / `reasoning` 忽略、非流式 JSON 回退、401 Key 脱敏、`/models` 解析、协程取消中止请求。
+- `CoachDomainAndAudioTest`（8 项）：否定保护控制词（“不要停，继续说”）、风格指令（“用英文说/慢一点/别说中文”）、停止/不回复/静音/恢复、`<think>` 与控制协议剥离、儿童/模糊语音澄清、有序切句与语言约束、`GenerationGate` 丢弃旧回调、`BargeInDetector` 过滤敲击/咳嗽/回声并在持续语音下触发、800ms `PreRollRingBuffer` 与 48k→16k `PcmResampler`、配置隔离键。
+- `ModelCenterAndSecurityTest`（6 项）：路径穿越拦截、SHA-256 计算、浮动分支 `main` 拒绝、HuggingFace/ModelScope 独立 URL 构造、缺失镜像明确报错、自动模式按健康度择源、动态语言解析在未实测时不硬编码中英文。
+- `ExampleRobolectricTest`（2 项）与 `ExampleUnitTest`（1 项）：应用名、清单资源解析、`model_catalog.json` 全量校验、Room 内存库历史开关与配置隔离。
+
+## 代码审查修复记录（2026-12-30）
+
+1. **流式 ASR 闭环与单消费者管道**：新增 `AsrStreamCoordinator`（有界 `Channel` 容量 128），消除 50 次/秒主线程协程调度，串联 `feed → StreamingEndpointDetector / isEndpoint() → finishStream() → sendUserMessage(fromVoice=true) → reArmListeningStream()`。
+2. **插话预录竞态修复**：`PreRollRingBuffer.snapshotAndClear()` + 先 `cancelStream(oldGen)`、再入队 `startStream(newGen, preRoll)`，最后切换 `LISTENING`。
+3. **ASR 模型解析与反射缓存**：新增 `AsrModelFileResolver` 同时兼容 `bilingual-*.onnx` 与上游 `encoder-*.onnx`；缓存 `SherpaReflectionHandles`、复用 `floatScratch` 并启用可选 `setEnableEndpoint(true)` / `isEndpoint()`。
+4. **NeuTTS 音色加载与非阻塞打断**：新增 `TtsModelFileResolver` 支持纯 `.gguf` 目录与 `.mtv` 安全路径解析；在 `loadModel()` 与 `selectVoice()` 实际调用 `nativeLoadVoice`；将阻塞合成与 40ms 分片推送移出 `handleMutex`，确保 `cancel()` 不被阻塞。
+5. **音频播放非阻塞写入**：`AudioPlaybackController` 将 `WRITE_BLOCKING` 改为 `WRITE_NON_BLOCKING` 轮询检查 `activeGeneration`，避免 `stopAndFlush()` 卡在满缓冲区后。
+6. **48k→16k 抗混叠降采样**：`PcmResampler.resample` 在降采样时加入三角窗低通抗混叠滤波，显著压制 12kHz 折叠噪声。
+7. **高频音频电平解耦**：`micLevel` / `playbackLevel` 移出 `MainUiState` 的 `combine`，由 `LiveAcousticSilkOrb` 单独订阅，避免每帧触发 `StatFs`/网络/Keystore 读取与整页重组；`storageAndNetInfo` 改为按需刷新。
+8. **模型加载取消保护**：`MainViewModel.startVoiceConversation()` 在 `loadModel()` 返回后检查 `if (!isActive) return@launch`。
+9. **跨配置只读历史隔离**：发送消息前若处于 `_isReadOnlySession`，自动隔离到新会话 ID，避免污染当前 LLM 上下文。
+10. **下载 416 与导入原子回滚**：`ModelDownloadManager` 在 HTTP `416` 时校验 `partialFile.length() == entry.sizeBytes`；`importLocalFolder` 在覆盖前备份 `.bak` 并在重命名失败时回滚。另补齐 `AudioCaptureController.onError` 主线程切回与 `currentTtsJob` `Dispatchers.IO` 调度。
 
 ## 真实命令结果
 
-- `./gradlew :app:testDebugUnitTest --no-daemon`：**通过**（26 项全部通过；首轮运行发现 `BargeInDetector` 在高噪咳嗽/外放回声时误抬升自适应噪声底，已修复后重跑全绿）。
-- `./gradlew :app:lintDebug --no-daemon`：**通过**（HTML 报告已生成至 `app/build/reports/lint-results-debug.html`）。
-- `./gradlew :app:assembleDebug --no-daemon`：**通过**。
-- Debug APK 路径：`app/build/outputs/apk/debug/app-debug.apk`（**67 MB**，不含任何 ASR/TTS 模型权重）。
+- `compile_applet`：**通过**（`Build succeeded`）。
+- `./gradlew :app:testDebugUnitTest --no-daemon --console=plain`：**通过（40 / 40 全部通过，0 失败，0 错误，0 跳过）**。
+  - `AsrTtsAndPipelineTest`: 14 passed
+  - `OpenAiClientTest`: 9 passed
+  - `CoachDomainAndAudioTest`: 8 passed
+  - `ModelCenterAndSecurityTest`: 6 passed
+  - `ExampleRobolectricTest`: 2 passed
+  - `ExampleUnitTest`: 1 passed
+- 上轮已通过：`./gradlew :app:lintDebug --no-daemon` 与 `./gradlew :app:assembleDebug --no-daemon`（Debug APK 约 67 MB，不含任何模型权重）。
 
 ## 参考仓库模型下载与完整性实测（2026-12-30）
 

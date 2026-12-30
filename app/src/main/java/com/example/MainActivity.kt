@@ -110,6 +110,8 @@ private fun ShengJianAppRoot(viewModel: MainViewModel) {
         ) {
             CoachScreen(
                 uiState = uiState,
+                micLevelFlow = viewModel.micLevel,
+                playbackLevelFlow = viewModel.playbackLevel,
                 onStartVoiceClick = startVoiceWithPermissionCheck,
                 onStopVoiceClick = viewModel::stopVoiceConversation,
                 onInterruptClick = { viewModel.interruptCurrentOutput() },
@@ -124,7 +126,10 @@ private fun ShengJianAppRoot(viewModel: MainViewModel) {
                 onSendText = { viewModel.sendUserMessage(it, fromVoice = false) },
                 onNewSession = viewModel::startNewSession,
                 onOpenHistory = { currentRoute = RoomRoute.HISTORY },
-                onOpenModelCenter = { currentRoute = RoomRoute.MODEL_CENTER },
+                onOpenModelCenter = {
+                    viewModel.refreshStorageAndNetworkInfo()
+                    currentRoute = RoomRoute.MODEL_CENTER
+                },
                 onOpenSettings = { currentRoute = RoomRoute.SETTINGS },
                 modifier = blurModifier
             )
@@ -158,7 +163,10 @@ private fun ShengJianAppRoot(viewModel: MainViewModel) {
                         RoomRoute.SETTINGS -> SettingsScreen(
                             uiState = uiState,
                             onBack = { currentRoute = RoomRoute.COACH },
-                            onOpenModelCenter = { currentRoute = RoomRoute.MODEL_CENTER },
+                            onOpenModelCenter = {
+                                viewModel.refreshStorageAndNetworkInfo()
+                                currentRoute = RoomRoute.MODEL_CENTER
+                            },
                             onSaveOpenAi = viewModel::saveOpenAiSettings,
                             onClearApiKey = viewModel::clearLlmApiKey,
                             onFetchModels = viewModel::fetchModels,

@@ -1,10 +1,12 @@
 package com.example.asr
 
+import com.example.audio.shortArrayToFloatArrayInto
 import com.example.models.InstalledModelRecord
 import com.example.models.ModelDescriptor
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.lang.reflect.Method
 
 data class AsrTranscription(
     val generationId: Long,
@@ -23,9 +25,65 @@ data class AsrRuntimeStatus(
     val detailMessage: String
 )
 
+data class ResolvedAsrFiles(
+    val tokensFile: File,
+    val encoderFile: File? = null,
+    val decoderFile: File? = null,
+    val joinerFile: File? = null,
+    val singleModelFile: File? = null
+)
+
 sealed interface AsrLoadResult {
     data class Ready(val status: AsrRuntimeStatus) : AsrLoadResult
     data class Unavailable(val reason: String, val repairGuide: String) : AsrLoadResult
+}
+
+/**
+ * Resolves sherpa-onnx ASR model files in [dir], supporting both upstream names
+ * (`encoder-*.onnx`, `tokens.txt`) and `shengjian-live2d` names (`bilingual-encoder.onnx`,
+ * `bilingual-tokens.txt`).
+ */
+object AsrModelFileResolver {
+    fun resolve(dir: File, streaming: Boolean): Result<ResolvedAsrFiles> {
+        if (!dir.exists() || !dir.isDirectory) {
+            return Result.failure(IllegalArgumentException("模型目录不存在：${dir.path}"))
+        }
+        val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+        val tokens = files.firstOrNull {
+            val n = it.name.lowercase()
+            n == "tokens.txt" || n.endsWith("-tokens.txt") || n.endsWith("_tokens.txt")
+        } ?: return Result.failure(IllegalArgumentException("模型目录缺少 tokens.txt（或 *-tokens.txt）"))
+
+        return if (streaming) {
+            val encoder = files.firstOrNull { matchesRole(it.name, "encoder") }
+            val decoder = files.firstOrNull { matchesRole(it.name, "decoder") }
+            val joiner = files.firstOrNull { matchesRole(it.name, "joiner") }
+            if (encoder == null || decoder == null || joiner == null) {
+                Result.failure(
+                    IllegalArgumentException("流式 Zipformer 模型缺少 encoder/decoder/joiner .onnx 文件")
+                )
+            } else {
+                Result.success(
+                    ResolvedAsrFiles(
+                        tokensFile = tokens,
+                        encoderFile = encoder,
+                        decoderFile = decoder,
+                        joinerFile = joiner
+                    )
+                )
+            }
+        } else {
+            val model = files.firstOrNull { it.name.endsWith(".onnx", ignoreCase = true) }
+                ?: return Result.failure(IllegalArgumentException("整句模型缺少 .onnx 权重文件"))
+            Result.success(ResolvedAsrFiles(tokensFile = tokens, singleModelFile = model))
+        }
+    }
+
+    private fun matchesRole(fileName: String, role: String): Boolean {
+        val n = fileName.lowercase()
+        if (!n.endsWith(".onnx")) return false
+        return n.startsWith(role) || n.contains("-$role") || n.contains("_$role")
+    }
 }
 
 /**
@@ -40,6 +98,7 @@ interface AsrEngine {
 
     suspend fun startStream(generationId: Long): Result<Unit>
     suspend fun feedPcm16k(generationId: Long, samples: ShortArray): AsrTranscription?
+    suspend fun isEndpoint(generationId: Long): Boolean = false
     suspend fun finishStream(generationId: Long): AsrTranscription?
     suspend fun cancelStream(generationId: Long)
     suspend fun unload()
@@ -47,9 +106,23 @@ interface AsrEngine {
     fun currentStatus(): AsrRuntimeStatus
 }
 
+private class SherpaReflectionHandles(
+    val createStream: Method,
+    val isReady: Method,
+    val decode: Method,
+    val getResult: Method,
+    val getResultText: Method,
+    val isEndpoint: Method?,
+    val acceptWaveform: Method,
+    val inputFinished: Method,
+    val releaseStream: Method?,
+    val releaseRecognizer: Method?
+)
+
 /**
  * Adapter for official k2-fsa sherpa-onnx Android AAR (arm64-v8a).
- * Keeps native handle access strictly serialized behind [handleMutex].
+ * Keeps native handle access strictly serialized behind [handleMutex], caches reflected methods
+ * once at model load, and reuses float scratch arrays to avoid per-frame GC churn.
  * If `libsherpa-onnx-jni.so` is not packaged in app/libs/, honestly reports Unavailable.
  */
 class SherpaOnnxAsrEngine : AsrEngine {
@@ -75,6 +148,8 @@ class SherpaOnnxAsrEngine : AsrEngine {
 
     private var nativeRecognizerObj: Any? = null
     private var nativeStreamObj: Any? = null
+    private var handles: SherpaReflectionHandles? = null
+    private var floatScratch: FloatArray = FloatArray(1600)
 
     override fun probeNativeRuntime(): Boolean {
         nativePresent?.let { return it }
@@ -96,20 +171,11 @@ class SherpaOnnxAsrEngine : AsrEngine {
         onProgress(0.15f, "正在检查本地模型目录...")
 
         val dir = File(installed.localDirPath)
-        if (!dir.exists() || !dir.isDirectory) {
-            lastDetail = "模型目录不存在：${installed.localDirPath}"
+        val resolved = AsrModelFileResolver.resolve(dir, descriptor.streaming).getOrElse { err ->
+            lastDetail = err.message ?: "模型目录无效"
             return@withLock AsrLoadResult.Unavailable(
                 reason = lastDetail,
-                repairGuide = "请前往模型中心重新下载或通过本地文件夹导入。"
-            )
-        }
-
-        val requiredCheck = verifyModelFiles(descriptor, dir)
-        if (requiredCheck != null) {
-            lastDetail = requiredCheck
-            return@withLock AsrLoadResult.Unavailable(
-                reason = requiredCheck,
-                repairGuide = "请确认已完整下载模型文件并校验通过。"
+                repairGuide = "请前往模型中心重新下载或通过本地文件夹导入完整模型。"
             )
         }
 
@@ -123,10 +189,8 @@ class SherpaOnnxAsrEngine : AsrEngine {
         }
 
         onProgress(0.8f, "正在初始化本地识别器...")
-        // Runtime initialization occurs only when official sherpa-onnx AAR is present in app/libs/.
-        // We never simulate decoding if native reflection fails.
         return@withLock try {
-            initSherpaReflectively(descriptor, dir)
+            initSherpaReflectively(descriptor, resolved)
             loadedModelId = descriptor.id
             loadedStreaming = descriptor.streaming
             loadedLanguages = descriptor.languages
@@ -143,60 +207,73 @@ class SherpaOnnxAsrEngine : AsrEngine {
         }
     }
 
-    private fun verifyModelFiles(descriptor: ModelDescriptor, dir: File): String? {
-        val files = dir.listFiles()?.map { it.name }?.toSet().orEmpty()
-        if (!files.contains("tokens.txt")) return "模型目录缺少 tokens.txt"
-        return if (descriptor.streaming) {
-            val hasEncoder = files.any { it.startsWith("encoder") && it.endsWith(".onnx") }
-            val hasDecoder = files.any { it.startsWith("decoder") && it.endsWith(".onnx") }
-            val hasJoiner = files.any { it.startsWith("joiner") && it.endsWith(".onnx") }
-            if (!hasEncoder || !hasDecoder || !hasJoiner) {
-                "流式 Zipformer 模型缺少 encoder/decoder/joiner .onnx 文件"
-            } else {
-                null
-            }
-        } else {
-            val hasModel = files.any { it.endsWith(".onnx") }
-            if (!hasModel) "整句模型缺少 .onnx 权重文件" else null
-        }
-    }
-
-    private fun initSherpaReflectively(descriptor: ModelDescriptor, dir: File) {
-        val files = dir.listFiles().orEmpty()
-        val tokensPath = File(dir, "tokens.txt").absolutePath
-        if (descriptor.streaming) {
-            val encoder = files.first { it.name.startsWith("encoder") && it.name.endsWith(".onnx") }.absolutePath
-            val decoder = files.first { it.name.startsWith("decoder") && it.name.endsWith(".onnx") }.absolutePath
-            val joiner = files.first { it.name.startsWith("joiner") && it.name.endsWith(".onnx") }.absolutePath
-            val transducerClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig")
-            val transducer = transducerClass.getDeclaredConstructor().newInstance()
-            transducerClass.getMethod("setEncoder", String::class.java).invoke(transducer, encoder)
-            transducerClass.getMethod("setDecoder", String::class.java).invoke(transducer, decoder)
-            transducerClass.getMethod("setJoiner", String::class.java).invoke(transducer, joiner)
-            val modelCfgClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineModelConfig")
-            val modelCfg = modelCfgClass.getDeclaredConstructor().newInstance()
-            modelCfgClass.getMethod("setTransducer", transducerClass).invoke(modelCfg, transducer)
-            modelCfgClass.getMethod("setTokens", String::class.java).invoke(modelCfg, tokensPath)
-            modelCfgClass.getMethod("setNumThreads", Int::class.javaPrimitiveType).invoke(modelCfg, 2)
-            val recCfgClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizerConfig")
-            val recCfg = recCfgClass.getDeclaredConstructor().newInstance()
-            recCfgClass.getMethod("setModelConfig", modelCfgClass).invoke(recCfg, modelCfg)
-            val recClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizer")
-            nativeRecognizerObj = recClass.getConstructor(
-                android.content.res.AssetManager::class.java,
-                recCfgClass
-            ).newInstance(null, recCfg)
-        } else {
+    private fun initSherpaReflectively(descriptor: ModelDescriptor, resolved: ResolvedAsrFiles) {
+        if (!descriptor.streaming) {
             throw UnsupportedOperationException("SenseVoice / 整句模型适配器待官方 AAR 实测接入")
         }
+        val encoder = requireNotNull(resolved.encoderFile).absolutePath
+        val decoder = requireNotNull(resolved.decoderFile).absolutePath
+        val joiner = requireNotNull(resolved.joinerFile).absolutePath
+        val tokensPath = resolved.tokensFile.absolutePath
+
+        val transducerClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig")
+        val transducer = transducerClass.getDeclaredConstructor().newInstance()
+        transducerClass.getMethod("setEncoder", String::class.java).invoke(transducer, encoder)
+        transducerClass.getMethod("setDecoder", String::class.java).invoke(transducer, decoder)
+        transducerClass.getMethod("setJoiner", String::class.java).invoke(transducer, joiner)
+
+        val modelCfgClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineModelConfig")
+        val modelCfg = modelCfgClass.getDeclaredConstructor().newInstance()
+        modelCfgClass.getMethod("setTransducer", transducerClass).invoke(modelCfg, transducer)
+        modelCfgClass.getMethod("setTokens", String::class.java).invoke(modelCfg, tokensPath)
+        modelCfgClass.getMethod("setNumThreads", Int::class.javaPrimitiveType).invoke(modelCfg, 2)
+
+        val recCfgClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizerConfig")
+        val recCfg = recCfgClass.getDeclaredConstructor().newInstance()
+        recCfgClass.getMethod("setModelConfig", modelCfgClass).invoke(recCfg, modelCfg)
+        // Enable built-in endpointing when supported by the bundled sherpa-onnx AAR
+        runCatching {
+            recCfgClass.getMethod("setEnableEndpoint", Boolean::class.javaPrimitiveType)
+                .invoke(recCfg, true)
+        }
+
+        val recClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizer")
+        val recognizer = recClass.getConstructor(
+            android.content.res.AssetManager::class.java,
+            recCfgClass
+        ).newInstance(null, recCfg)
+
+        val streamClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineStream")
+        val resultClass = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizerResult")
+
+        handles = SherpaReflectionHandles(
+            createStream = recClass.getMethod("createStream"),
+            isReady = recClass.getMethod("isReady", streamClass),
+            decode = recClass.getMethod("decode", streamClass),
+            getResult = recClass.getMethod("getResult", streamClass),
+            getResultText = resultClass.getMethod("getText"),
+            isEndpoint = runCatching { recClass.getMethod("isEndpoint", streamClass) }.getOrNull(),
+            acceptWaveform = streamClass.getMethod(
+                "acceptWaveform",
+                FloatArray::class.java,
+                Int::class.javaPrimitiveType
+            ),
+            inputFinished = streamClass.getMethod("inputFinished"),
+            releaseStream = streamClass.methods.firstOrNull { it.name == "release" },
+            releaseRecognizer = recClass.methods.firstOrNull { it.name == "release" }
+        )
+        nativeRecognizerObj = recognizer
     }
 
     override suspend fun startStream(generationId: Long): Result<Unit> = handleMutex.withLock {
         val recognizer = nativeRecognizerObj
-            ?: return@withLock Result.failure(IllegalStateException(lastDetail))
+        val h = handles
+        if (recognizer == null || h == null) {
+            return@withLock Result.failure(IllegalStateException(lastDetail))
+        }
         return@withLock runCatching {
             releaseStreamLocked()
-            val stream = recognizer.javaClass.getMethod("createStream").invoke(recognizer)
+            val stream = h.createStream.invoke(recognizer)
             nativeStreamObj = stream
             activeGeneration = generationId
         }
@@ -204,40 +281,54 @@ class SherpaOnnxAsrEngine : AsrEngine {
 
     override suspend fun feedPcm16k(generationId: Long, samples: ShortArray): AsrTranscription? =
         handleMutex.withLock {
-            if (activeGeneration != generationId) return@withLock null
+            if (activeGeneration != generationId || samples.isEmpty()) return@withLock null
             val recognizer = nativeRecognizerObj ?: return@withLock null
             val stream = nativeStreamObj ?: return@withLock null
+            val h = handles ?: return@withLock null
             return@withLock runCatching {
-                val floatSamples = com.example.audio.shortArrayToFloatArray(samples)
-                stream.javaClass.getMethod(
-                    "acceptWaveform",
-                    FloatArray::class.java,
-                    Int::class.javaPrimitiveType
-                ).invoke(stream, floatSamples, 16_000)
-                val isReadyMethod = recognizer.javaClass.getMethod("isReady", stream.javaClass)
-                val decodeMethod = recognizer.javaClass.getMethod("decode", stream.javaClass)
-                while (isReadyMethod.invoke(recognizer, stream) as Boolean) {
-                    decodeMethod.invoke(recognizer, stream)
+                val inputArray = if (samples.size == floatScratch.size) {
+                    shortArrayToFloatArrayInto(samples, floatScratch)
+                    floatScratch
+                } else {
+                    FloatArray(samples.size).also {
+                        shortArrayToFloatArrayInto(samples, it)
+                        if (samples.size > floatScratch.size) {
+                            floatScratch = FloatArray(samples.size)
+                        }
+                    }
                 }
-                val result = recognizer.javaClass.getMethod("getResult", stream.javaClass).invoke(recognizer)
-                val text = result?.javaClass?.getMethod("getText")?.invoke(result) as? String ?: ""
-                if (activeGeneration != generationId) null else AsrTranscription(generationId, text.trim(), isFinal = false)
+                h.acceptWaveform.invoke(stream, inputArray, 16_000)
+                while (h.isReady.invoke(recognizer, stream) as Boolean) {
+                    h.decode.invoke(recognizer, stream)
+                }
+                val result = h.getResult.invoke(recognizer, stream)
+                val text = (result?.let { h.getResultText.invoke(it) } as? String ?: "").trim()
+                if (activeGeneration != generationId) null else AsrTranscription(generationId, text, isFinal = false)
             }.getOrNull()
         }
+
+    override suspend fun isEndpoint(generationId: Long): Boolean = handleMutex.withLock {
+        if (activeGeneration != generationId) return@withLock false
+        val recognizer = nativeRecognizerObj ?: return@withLock false
+        val stream = nativeStreamObj ?: return@withLock false
+        val endpointMethod = handles?.isEndpoint ?: return@withLock false
+        return@withLock runCatching {
+            endpointMethod.invoke(recognizer, stream) as Boolean
+        }.getOrDefault(false)
+    }
 
     override suspend fun finishStream(generationId: Long): AsrTranscription? = handleMutex.withLock {
         if (activeGeneration != generationId) return@withLock null
         val recognizer = nativeRecognizerObj ?: return@withLock null
         val stream = nativeStreamObj ?: return@withLock null
+        val h = handles ?: return@withLock null
         return@withLock runCatching {
-            stream.javaClass.getMethod("inputFinished").invoke(stream)
-            val isReadyMethod = recognizer.javaClass.getMethod("isReady", stream.javaClass)
-            val decodeMethod = recognizer.javaClass.getMethod("decode", stream.javaClass)
-            while (isReadyMethod.invoke(recognizer, stream) as Boolean) {
-                decodeMethod.invoke(recognizer, stream)
+            h.inputFinished.invoke(stream)
+            while (h.isReady.invoke(recognizer, stream) as Boolean) {
+                h.decode.invoke(recognizer, stream)
             }
-            val result = recognizer.javaClass.getMethod("getResult", stream.javaClass).invoke(recognizer)
-            val text = (result?.javaClass?.getMethod("getText")?.invoke(result) as? String ?: "").trim()
+            val result = h.getResult.invoke(recognizer, stream)
+            val text = (result?.let { h.getResultText.invoke(it) } as? String ?: "").trim()
             releaseStreamLocked()
             activeGeneration = -1L
             AsrTranscription(generationId, text, isFinal = true)
@@ -261,8 +352,9 @@ class SherpaOnnxAsrEngine : AsrEngine {
 
     private fun releaseStreamLocked() {
         runCatching {
-            nativeStreamObj?.let { s ->
-                s.javaClass.methods.firstOrNull { it.name == "release" }?.invoke(s)
+            val s = nativeStreamObj
+            if (s != null) {
+                handles?.releaseStream?.invoke(s)
             }
         }
         nativeStreamObj = null
@@ -272,11 +364,13 @@ class SherpaOnnxAsrEngine : AsrEngine {
         activeGeneration = -1L
         releaseStreamLocked()
         runCatching {
-            nativeRecognizerObj?.let { r ->
-                r.javaClass.methods.firstOrNull { it.name == "release" }?.invoke(r)
+            val r = nativeRecognizerObj
+            if (r != null) {
+                handles?.releaseRecognizer?.invoke(r)
             }
         }
         nativeRecognizerObj = null
+        handles = null
         loadedModelId = null
         loadedStreaming = false
         loadedLanguages = emptyList()

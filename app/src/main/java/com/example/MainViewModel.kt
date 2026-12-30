@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.asr.AsrLoadResult
+import com.example.asr.AsrStreamCoordinator
 import com.example.data.AppSettings
 import com.example.data.ChatMessageEntity
 import com.example.data.ChatSessionEntity
@@ -38,7 +39,9 @@ import com.example.models.VoicePackInfo
 import com.example.tts.TtsLoadResult
 import com.example.tts.TtsSynthRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -106,8 +109,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _messages = MutableStateFlow<List<UiMessage>>(emptyList())
     private val _partialCaption = MutableStateFlow("")
     private val _micLevel = MutableStateFlow(0f)
+    val micLevel: StateFlow<Float> = _micLevel.asStateFlow()
+    val playbackLevel: StateFlow<Float> = container.audioPlayback.outputLevel
+
     private val _isVoiceActive = MutableStateFlow(false)
     private val _activeSessionId = MutableStateFlow(UUID.randomUUID().toString())
+    private val _isReadOnlySession = MutableStateFlow(false)
     private val _fetchedModels = MutableStateFlow<List<String>>(emptyList())
     private val _isFetchingModels = MutableStateFlow(false)
     private val _apiStatusMessage = MutableStateFlow("")
@@ -115,6 +122,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isProbing = MutableStateFlow(false)
     private val _modelBanner = MutableStateFlow("")
     private val _credentialTick = MutableStateFlow(0)
+    private val _storageAndNetInfo = MutableStateFlow(0L to false)
 
     private var currentLlmJob: Job? = null
     private var currentTtsJob: Job? = null
@@ -122,24 +130,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var consecutiveUnclearCount = 0
     private val probeClient = OkHttpClient()
 
+    private val asrCoordinator = AsrStreamCoordinator(
+        engine = container.asrEngine,
+        scope = viewModelScope,
+        dispatcher = Dispatchers.Default,
+        onPartial = { genId, text ->
+            if (generationGate.isCurrent(genId)) {
+                _partialCaption.value = text
+            }
+        },
+        onFinal = { genId, finalText ->
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                if (generationGate.isCurrent(genId)) {
+                    _partialCaption.value = ""
+                    sendUserMessage(finalText, fromVoice = true)
+                }
+            }
+        },
+        onError = { msg ->
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                _statusDetail.value = msg
+            }
+        }
+    )
+
     private val _settings = container.preferences.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     private val _savedSessions = container.historyRepository.observeAllSessions()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    // High-frequency 50 Hz audio levels intentionally excluded from combine so StatFs/network/Keystore never churn per frame
     val uiState: StateFlow<MainUiState> = combine(
         combine(_settings, _sessionState, _statusDetail, _messages, _partialCaption) { s, st, d, m, p ->
             Tuple5(s, st, d, m, p)
         },
-        combine(_micLevel, container.audioPlayback.outputLevel, container.audioPlayback.outputRouteLabel, _isVoiceActive, _activeSessionId) { ml, pl, route, va, sid ->
-            Tuple5(ml, pl, route, va, sid)
+        combine(container.audioPlayback.outputRouteLabel, _isVoiceActive, _activeSessionId, _isReadOnlySession) { route, va, sid, ro ->
+            Tuple4(route, va, sid, ro)
         },
         combine(_fetchedModels, _isFetchingModels, _apiStatusMessage, _probes, _isProbing) { fm, ifm, asm, pr, ipr ->
             Tuple5(fm, ifm, asm, pr, ipr)
         },
-        combine(DownloadProgressRegistry.states, _modelBanner, _savedSessions, _credentialTick) { dl, mb, ss, ct ->
-            Tuple4(dl, mb, ss, ct)
+        combine(DownloadProgressRegistry.states, _modelBanner, _savedSessions, _credentialTick, _storageAndNetInfo) { dl, mb, ss, ct, sni ->
+            Tuple5(dl, mb, ss, ct, sni)
         }
     ) { a, b, c, d ->
         val settings = a.first
@@ -163,13 +196,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             settings = settings,
             sessionState = a.second,
             statusDetail = a.third,
-            activeSessionId = b.fifth,
+            activeSessionId = b.third,
             messages = a.fourth,
             partialCaption = a.fifth,
-            micLevel = b.first,
-            playbackLevel = b.second,
-            outputRouteLabel = b.third,
-            isVoiceSessionActive = b.fourth,
+            micLevel = 0f,
+            playbackLevel = 0f,
+            outputRouteLabel = b.first,
+            isVoiceSessionActive = b.second,
             availableLanguages = dynamicLangs,
             availableVoices = voices,
             fetchedModels = c.first,
@@ -186,8 +219,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 probes = c.fourth,
                 isProbing = c.fifth,
                 downloads = d.first,
-                availableSpaceMb = container.downloadManager.availableStorageBytes() / (1024 * 1024),
-                isMeteredNetwork = container.downloadManager.isMeteredNetwork(),
+                availableSpaceMb = d.fifth.first,
+                isMeteredNetwork = d.fifth.second,
                 statusBanner = d.second,
                 nativeAsrPresent = asrNative,
                 nativeTtsPresent = ttsNative
@@ -197,6 +230,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MainUiState())
 
     init {
+        refreshStorageAndNetworkInfo()
         container.audioPlayback.attachListeners(
             onFocusLost = {
                 interruptCurrentOutput("音频焦点丢失，已停止播放")
@@ -209,6 +243,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     refreshIdleSessionState(settings)
                 }
             }
+        }
+    }
+
+    fun refreshStorageAndNetworkInfo() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val spaceMb = container.downloadManager.availableStorageBytes() / (1024 * 1024)
+            val metered = container.downloadManager.isMeteredNetwork()
+            _storageAndNetInfo.value = spaceMb to metered
         }
     }
 
@@ -280,6 +322,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _statusDetail.value = "ASR 已就绪，但 TTS 不可用：${ttsRes.reason}"
                         }
                     }
+                    if (!isActive) return@launch
                     startAudioCaptureLoop()
                 }
             }
@@ -311,17 +354,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         triggerBargeInWithPreRoll()
                     }
                 } else if (_sessionState.value == SessionState.LISTENING) {
-                    viewModelScope.launch {
-                        val partial = container.asrEngine.feedPcm16k(generationGate.currentId(), frame.pcm16k)
-                        if (partial != null && generationGate.isCurrent(partial.generationId) && partial.text.isNotBlank()) {
-                            _partialCaption.value = partial.text
-                        }
-                    }
+                    asrCoordinator.offerAudioFrame(
+                        generationId = generationGate.currentId(),
+                        samples = frame.pcm16k,
+                        rmsNormalized = frame.rmsNormalized,
+                        timestampMs = frame.timestampMs
+                    )
                 }
             },
             onError = { msg ->
-                _statusDetail.value = msg
-                stopVoiceConversation()
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    _statusDetail.value = msg
+                    stopVoiceConversation()
+                }
             }
         )
 
@@ -335,9 +380,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (caps.agcEnabled) add("AGC")
                 }.joinToString("/")
                 _statusDetail.value = "正在听你说（${caps.sampleRateHz}Hz${if (fx.isNotEmpty()) " · $fx" else ""}）"
-                viewModelScope.launch {
-                    container.asrEngine.startStream(gen)
-                }
+                asrCoordinator.startStream(gen)
             },
             onFailure = { err ->
                 _isVoiceActive.value = false
@@ -350,20 +393,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun triggerBargeInWithPreRoll() {
-        val preRoll = container.audioCapture.preRollBuffer.snapshot()
-        interruptCurrentOutput("检测到开口插话，已打断并保留前 ${container.audioCapture.preRollBuffer.durationMs()} ms 预录")
+    private fun reArmListeningStream() {
+        if (!_isVoiceActive.value) return
         val newGen = generationGate.next()
+        _partialCaption.value = ""
         _sessionState.value = SessionState.LISTENING
-        viewModelScope.launch {
-            container.asrEngine.startStream(newGen)
-            if (preRoll.isNotEmpty()) {
-                val res = container.asrEngine.feedPcm16k(newGen, preRoll)
-                if (res != null && generationGate.isCurrent(newGen)) {
-                    _partialCaption.value = res.text
-                }
-            }
-        }
+        _statusDetail.value = "正在听你说"
+        asrCoordinator.startStream(newGen)
+    }
+
+    private fun triggerBargeInWithPreRoll() {
+        val preRoll = container.audioCapture.preRollBuffer.snapshotAndClear()
+        val oldGen = generationGate.currentId()
+        asrCoordinator.cancelStream(oldGen)
+        interruptCurrentOutput("检测到开口插话，已打断并保留前 ${preRoll.size * 1000 / 16_000} ms 预录")
+        val newGen = generationGate.next()
+        // Enqueue Start(newGen, preRoll) BEFORE setting state to LISTENING so new frames never outrun pre-roll
+        asrCoordinator.startStream(newGen, preRoll)
+        _sessionState.value = SessionState.LISTENING
     }
 
     fun interruptCurrentOutput(reason: String = "已打断") {
@@ -373,6 +420,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentLlmJob = null
         currentTtsJob?.cancel()
         currentTtsJob = null
+        asrCoordinator.cancelStream(oldGen)
         container.ttsEngine.cancel(oldGen)
         container.audioPlayback.stopAndFlush()
         bargeInDetector.reset()
@@ -386,6 +434,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentVoiceLoadJob?.cancel()
         currentLlmJob?.cancel()
         currentTtsJob?.cancel()
+        asrCoordinator.stopAll()
         container.ttsEngine.cancel(oldGen)
         container.audioCapture.stop()
         container.audioPlayback.stopAndFlush()
@@ -454,6 +503,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         consecutiveUnclearCount = 0
 
+        // If user previously opened a read-only cross-config history session, isolate cleanly into a new session
+        if (_isReadOnlySession.value) {
+            _activeSessionId.value = UUID.randomUUID().toString()
+            _messages.value = emptyList()
+            _isReadOnlySession.value = false
+        }
+
+        val activeSessionId = _activeSessionId.value
+
         // Cancel any previous in-flight generation before starting a new turn
         val prevGen = generationGate.currentId()
         currentLlmJob?.cancel()
@@ -463,7 +521,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val turnGen = generationGate.next()
         _partialCaption.value = ""
-        appendAndMaybePersist(settings, sessionId, configKey, "user", text)
+        appendAndMaybePersist(settings, activeSessionId, configKey, "user", text)
 
         if (settings.openAiBaseUrl.isBlank() || settings.openAiModel.isBlank()) {
             _sessionState.value = SessionState.NETWORK_ERROR
@@ -551,7 +609,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         viewModelScope.launch {
                             container.historyRepository.recordMessage(
                                 persistEnabled = settings.historyEnabled,
-                                sessionId = sessionId,
+                                sessionId = activeSessionId,
                                 sessionTitle = text,
                                 role = "assistant",
                                 text = sanitized.displayText,
@@ -562,6 +620,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (sanitized.shouldSpeak && !settings.ttsMuted) {
                             speakReplyIfAvailable(turnGen, sanitized.displayText, settings)
+                        } else if (_isVoiceActive.value) {
+                            reArmListeningStream()
                         } else {
                             refreshIdleSessionState(settings)
                         }
@@ -585,8 +645,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ttsStatus = container.ttsEngine.currentStatus()
         if (!ttsStatus.modelLoaded) {
             // Honest: keep text reply visible without pretending TTS spoke
-            _sessionState.value = if (_isVoiceActive.value) SessionState.LISTENING else SessionState.IDLE
-            _statusDetail.value = "文字已生成（本地 NeuTTS 尚未就绪，未播放语音）"
+            if (_isVoiceActive.value) {
+                reArmListeningStream()
+                _statusDetail.value = "文字已生成（本地 NeuTTS 尚未就绪，未播放语音）"
+            } else {
+                _sessionState.value = SessionState.IDLE
+                _statusDetail.value = "文字已生成（本地 NeuTTS 尚未就绪，未播放语音）"
+            }
             return
         }
         val segments = UtteranceSegmenter.splitIntoSegments(
@@ -594,7 +659,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             preferredLanguage = settings.replyLanguage,
             verifiedTtsLanguages = ttsStatus.verifiedLanguages.toSet()
         )
-        currentTtsJob = viewModelScope.launch {
+        currentTtsJob = viewModelScope.launch(Dispatchers.IO) {
             _sessionState.value = SessionState.SPEAKING
             _statusDetail.value = "正在本地朗读..."
             val prepared = container.audioPlayback.prepareStream(
@@ -625,8 +690,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (generationGate.isCurrent(turnGen)) {
                 container.audioPlayback.stopAndFlush()
-                _sessionState.value = if (_isVoiceActive.value) SessionState.LISTENING else SessionState.IDLE
-                _statusDetail.value = if (_isVoiceActive.value) "正在听你说" else "待机"
+                if (_isVoiceActive.value) {
+                    reArmListeningStream()
+                } else {
+                    _sessionState.value = SessionState.IDLE
+                    _statusDetail.value = "待机"
+                }
             }
         }
     }
@@ -668,6 +737,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startNewSession() {
         interruptCurrentOutput("已开启新会话")
         _activeSessionId.value = UUID.randomUUID().toString()
+        _isReadOnlySession.value = false
         _messages.value = emptyList()
         _partialCaption.value = ""
         consecutiveUnclearCount = 0
@@ -678,16 +748,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val settings = _settings.value
             val currentConfig = HistoryRepository.computeConfigKey(settings.openAiBaseUrl, settings.openAiModel)
+            val isCrossConfig = session.configKey != currentConfig
             val rows: List<ChatMessageEntity> = container.historyRepository.loadIsolatedContext(
                 sessionId = session.id,
-                configKey = if (session.configKey == currentConfig) currentConfig else session.configKey
+                configKey = if (!isCrossConfig) currentConfig else session.configKey
             )
             _activeSessionId.value = session.id
+            _isReadOnlySession.value = isCrossConfig
             _messages.value = rows.map {
                 UiMessage(it.id, it.role, it.text, it.unclear, it.statusNote, it.createdAtMs)
             }
-            if (session.configKey != currentConfig) {
-                _statusDetail.value = "提示：此历史属于不同接口配置，仅供只读回看以免污染当前上下文。"
+            if (isCrossConfig) {
+                _statusDetail.value = "提示：此历史属于不同接口配置，仅供只读回看；发送新消息会自动开启新上下文以免污染。"
             }
         }
     }
@@ -903,7 +975,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             when (model.kind) {
                 ModelKind.ASR -> container.preferences.updateActiveModels(model.id, s.activeTtsModelId, s.activeVoiceId)
                 ModelKind.TTS -> container.preferences.updateActiveModels(s.activeAsrModelId, model.id, s.activeVoiceId)
-                ModelKind.VOICE -> container.preferences.updateActiveModels(s.activeAsrModelId, s.activeTtsModelId, model.id)
+                ModelKind.VOICE -> {
+                    container.preferences.updateActiveModels(s.activeAsrModelId, s.activeTtsModelId, model.id)
+                    if (container.ttsEngine.currentStatus().modelLoaded) {
+                        val voiceDir = s.installedModels[model.id]?.localDirPath?.let { java.io.File(it) }
+                        container.ttsEngine.selectVoice(model.id, voiceDir).onFailure { err ->
+                            _modelBanner.value = "切换音色失败：${err.message}"
+                            return@launch
+                        }
+                    }
+                }
             }
             _modelBanner.value = "已切换当前${model.kind.labelZh}：${model.displayName}"
         }
@@ -943,6 +1024,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             container.preferences.removeInstalledModel(modelId)
             if (_settings.value.activeAsrModelId == modelId) container.asrEngine.unload()
             if (_settings.value.activeTtsModelId == modelId) container.ttsEngine.unload()
+            refreshStorageAndNetworkInfo()
             _modelBanner.value = "已删除模型文件并释放空间"
         }
     }

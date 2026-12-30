@@ -2,6 +2,8 @@ package com.example.tts
 
 import com.example.models.InstalledModelRecord
 import com.example.models.ModelDescriptor
+import com.example.models.ModelPathSecurity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -17,6 +19,13 @@ data class TtsRuntimeStatus(
     val detailMessage: String
 )
 
+data class ResolvedTtsFiles(
+    val modelDir: File,
+    val ggufFiles: List<File>,
+    val configJson: File?,
+    val voiceFile: File?
+)
+
 sealed interface TtsLoadResult {
     data class Ready(val status: TtsRuntimeStatus) : TtsLoadResult
     data class Unavailable(val reason: String, val licenseNote: String, val repairGuide: String) : TtsLoadResult
@@ -29,6 +38,50 @@ data class TtsSynthRequest(
     val voiceId: String?,
     val experimentalSpeed: Float
 )
+
+/**
+ * Resolves NeuTTS model files safely. Accepts both full HuggingFace directories (`config.json` +
+ * `.gguf`) and standalone merged `.gguf` directories (such as reassembled `shengjian-live2d`
+ * backbone/decoder weights), and validates optional `.mtv` voice files against path traversal.
+ */
+object TtsModelFileResolver {
+    fun resolve(dir: File, voiceId: String? = null, extraVoiceDir: File? = null): Result<ResolvedTtsFiles> {
+        if (!dir.exists() || !dir.isDirectory) {
+            return Result.failure(IllegalArgumentException("TTS 模型目录不存在：${dir.path}"))
+        }
+        val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+        val ggufs = files.filter { it.name.endsWith(".gguf", ignoreCase = true) }.sortedBy { it.name }
+        if (ggufs.isEmpty()) {
+            return Result.failure(IllegalArgumentException("NeuTTS 目录缺少 .gguf 权重文件"))
+        }
+        val config = files.firstOrNull { it.name.equals("config.json", ignoreCase = true) }
+
+        val voiceFile = if (!voiceId.isNullOrBlank()) {
+            val safeName = if (voiceId.endsWith(".mtv", ignoreCase = true)) voiceId else "$voiceId.mtv"
+            if (!ModelPathSecurity.isSafeRelativePath(safeName)) {
+                return Result.failure(IllegalArgumentException("音色标识非法：$voiceId"))
+            }
+            val inModelDir = runCatching { ModelPathSecurity.resolveSafeChild(dir, safeName) }.getOrNull()
+                ?.takeIf { it.exists() && it.isFile }
+            val inExtraDir = extraVoiceDir?.let { vDir ->
+                runCatching { ModelPathSecurity.resolveSafeChild(vDir, safeName) }.getOrNull()
+                    ?.takeIf { it.exists() && it.isFile }
+            }
+            inModelDir ?: inExtraDir
+        } else {
+            null
+        }
+
+        return Result.success(
+            ResolvedTtsFiles(
+                modelDir = dir,
+                ggufFiles = ggufs,
+                configJson = config,
+                voiceFile = voiceFile
+            )
+        )
+    }
+}
 
 /**
  * JNI bridge matching the official NeuTTS C API (`neutts.h`) contract.
@@ -67,6 +120,9 @@ interface TtsEngine {
         onProgress: (Float, String) -> Unit
     ): TtsLoadResult
 
+    suspend fun selectVoice(voiceId: String?, voiceDir: File? = null): Result<Unit> =
+        Result.failure(UnsupportedOperationException("当前 TTS 引擎未实现音色切换"))
+
     /**
      * Synthesizes [request] and streams PCM chunks to [onPcmChunk].
      * Returns actual sample rate used, or failure if runtime/model unavailable or cancelled.
@@ -97,6 +153,9 @@ class NeuTtsEngine : TtsEngine {
     private var nativeHandle: Long = 0L
 
     @Volatile
+    private var loadedModelDir: File? = null
+
+    @Volatile
     private var sampleRateHz: Int = 0
 
     @Volatile
@@ -123,22 +182,12 @@ class NeuTtsEngine : TtsEngine {
         onProgress(0.15f, "正在校验本地 NeuTTS 文件...")
 
         val dir = File(installed.localDirPath)
-        if (!dir.exists() || !dir.isDirectory) {
-            lastDetail = "TTS 模型目录不存在"
+        val resolved = TtsModelFileResolver.resolve(dir, voiceId).getOrElse { err ->
+            lastDetail = err.message ?: "TTS 模型目录无效"
             return@withLock TtsLoadResult.Unavailable(
                 reason = lastDetail,
                 licenseNote = descriptor.licenseSummary,
-                repairGuide = "请在模型中心重新下载或导入 NeuTTS Mini 1。"
-            )
-        }
-
-        val files = dir.listFiles()?.map { it.name }?.toSet().orEmpty()
-        if (!files.contains("config.json") || files.none { it.endsWith(".gguf") }) {
-            lastDetail = "NeuTTS 目录缺少 config.json 或 .gguf 权重文件"
-            return@withLock TtsLoadResult.Unavailable(
-                reason = lastDetail,
-                licenseNote = descriptor.licenseSummary,
-                repairGuide = "请确认模型文件完整并通过 SHA-256 校验。"
+                repairGuide = "请在模型中心重新下载或导入包含 .gguf 权重的 NeuTTS 模型目录。"
             )
         }
 
@@ -153,7 +202,7 @@ class NeuTtsEngine : TtsEngine {
         }
 
         return@withLock try {
-            val handle = NeuTtsNativeBridge.nativeCreate(dir.absolutePath)
+            val handle = NeuTtsNativeBridge.nativeCreate(resolved.modelDir.absolutePath)
             if (handle == 0L) {
                 lastDetail = "NeuTTS nativeCreate 返回空句柄"
                 return@withLock TtsLoadResult.Unavailable(
@@ -172,12 +221,28 @@ class NeuTtsEngine : TtsEngine {
                     repairGuide = "采样率必须由 runtime 显式提供，已拒绝猜测。"
                 )
             }
+
+            // Explicitly load selected .mtv voice pack when present
+            var appliedVoiceId: String? = null
+            if (resolved.voiceFile != null) {
+                val loadedVoice = NeuTtsNativeBridge.nativeLoadVoice(handle, resolved.voiceFile.absolutePath)
+                if (loadedVoice) {
+                    appliedVoiceId = voiceId
+                } else {
+                    lastDetail = "NeuTTS 已加载，但音色加载失败：${resolved.voiceFile.name}"
+                }
+            }
+
             nativeHandle = handle
+            loadedModelDir = resolved.modelDir
             sampleRateHz = sr
             activeModelId = descriptor.id
-            activeVoiceId = voiceId
+            activeVoiceId = appliedVoiceId
             verifiedLangs = installed.verifiedLanguages
-            lastDetail = "NeuTTS 已就绪 (${sr} Hz)"
+            if (appliedVoiceId != null || resolved.voiceFile == null) {
+                val cfgTag = if (resolved.configJson != null) "" else " · 纯 GGUF"
+                lastDetail = "NeuTTS 已就绪 (${sr} Hz$cfgTag)"
+            }
             onProgress(1f, lastDetail)
             TtsLoadResult.Ready(currentStatus())
         } catch (e: Throwable) {
@@ -191,35 +256,79 @@ class NeuTtsEngine : TtsEngine {
         }
     }
 
+    override suspend fun selectVoice(voiceId: String?, voiceDir: File?): Result<Unit> = handleMutex.withLock {
+        val handle = nativeHandle
+        val modelDir = loadedModelDir
+        if (handle == 0L || modelDir == null) {
+            return@withLock Result.failure(IllegalStateException("NeuTTS 尚未加载到内存"))
+        }
+        if (voiceId.isNullOrBlank()) {
+            activeVoiceId = null
+            return@withLock Result.success(Unit)
+        }
+        val resolved = TtsModelFileResolver.resolve(modelDir, voiceId, voiceDir).getOrElse {
+            return@withLock Result.failure(it)
+        }
+        val voiceFile = resolved.voiceFile
+            ?: return@withLock Result.failure(IllegalArgumentException("未找到音色文件：$voiceId.mtv"))
+        val ok = runCatching {
+            NeuTtsNativeBridge.nativeLoadVoice(handle, voiceFile.absolutePath)
+        }.getOrDefault(false)
+        if (!ok) {
+            return@withLock Result.failure(IllegalStateException("nativeLoadVoice 返回失败：${voiceFile.name}"))
+        }
+        activeVoiceId = voiceId
+        Result.success(Unit)
+    }
+
     override suspend fun synthesizeStreaming(
         request: TtsSynthRequest,
         onPcmChunk: (sampleRateHz: Int, pcm: ShortArray) -> Boolean
-    ): Result<Int> = handleMutex.withLock {
-        val handle = nativeHandle
-        if (handle == 0L || sampleRateHz <= 0) {
-            return@withLock Result.failure(IllegalStateException(lastDetail))
+    ): Result<Int> {
+        val handle: Long
+        val sr: Int
+        handleMutex.withLock {
+            handle = nativeHandle
+            sr = sampleRateHz
+            if (handle == 0L || sr <= 0) {
+                return Result.failure(IllegalStateException(lastDetail))
+            }
+            activeGeneration.set(request.generationId)
+            synthesisCallCounter.incrementAndGet()
         }
-        activeGeneration.set(request.generationId)
-        synthesisCallCounter.incrementAndGet()
-        return@withLock try {
+
+        // Release handleMutex around synthesis/playback so cancel() is never blocked
+        return try {
             val lang = request.languageCode ?: "en"
             val pcm = NeuTtsNativeBridge.nativeSynthesizeChunk(handle, request.text, lang)
             if (activeGeneration.get() != request.generationId) {
-                return@withLock Result.failure(kotlinx.coroutines.CancellationException("TTS 已被打断"))
+                return Result.failure(CancellationException("TTS 已被打断"))
             }
             if (pcm == null || pcm.isEmpty()) {
-                return@withLock Result.failure(IllegalStateException("NeuTTS 未返回有效音频"))
+                return Result.failure(IllegalStateException("NeuTTS 未返回有效音频"))
             }
-            onPcmChunk(sampleRateHz, pcm)
-            Result.success(sampleRateHz)
+            // Stream in ~40ms slices so UI cancellation stops playback immediately
+            val sliceSize = maxOf(256, sr / 25)
+            var offset = 0
+            while (offset < pcm.size) {
+                if (activeGeneration.get() != request.generationId) {
+                    return Result.failure(CancellationException("TTS 已被打断"))
+                }
+                val end = minOf(offset + sliceSize, pcm.size)
+                val slice = if (offset == 0 && end == pcm.size) pcm else pcm.copyOfRange(offset, end)
+                if (!onPcmChunk(sr, slice)) {
+                    return Result.failure(CancellationException("TTS 播放已中断"))
+                }
+                offset = end
+            }
+            Result.success(sr)
         } catch (e: Throwable) {
             Result.failure(e)
         }
     }
 
     override fun cancel(generationId: Long) {
-        if (activeGeneration.get() == generationId) {
-            activeGeneration.set(-1L)
+        if (activeGeneration.compareAndSet(generationId, -1L)) {
             val handle = nativeHandle
             if (handle != 0L) {
                 runCatching { NeuTtsNativeBridge.nativeCancel(handle) }
@@ -237,6 +346,7 @@ class NeuTtsEngine : TtsEngine {
             runCatching { NeuTtsNativeBridge.nativeDestroy(nativeHandle) }
         }
         nativeHandle = 0L
+        loadedModelDir = null
         sampleRateHz = 0
         activeModelId = null
         activeVoiceId = null

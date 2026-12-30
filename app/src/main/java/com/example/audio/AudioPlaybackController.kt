@@ -117,18 +117,43 @@ class AudioPlaybackController(
 
     /**
      * Writes PCM samples only if [generationId] still matches the active turn.
+     * Uses non-blocking writes in a brief poll loop so [stopAndFlush] is never blocked behind
+     * a full AudioTrack buffer.
      */
     fun writePcm(generationId: Long, samples: ShortArray): Boolean {
         if (activeGeneration.get() != generationId || samples.isEmpty()) return false
         val rms = AudioLevelMeter.rmsNormalized(samples)
         _outputLevel.value = rms
         referenceBuffer.onPlaybackChunk(samples)
-        synchronized(lock) {
+
+        var offset = 0
+        var emptyWrites = 0
+        while (offset < samples.size) {
             if (activeGeneration.get() != generationId) return false
-            val track = audioTrack ?: return false
-            val written = track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
-            return written >= 0
+            val written = synchronized(lock) {
+                if (activeGeneration.get() != generationId) return false
+                val track = audioTrack ?: return false
+                track.write(samples, offset, samples.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+            }
+            when {
+                written > 0 -> {
+                    offset += written
+                    emptyWrites = 0
+                }
+                written == 0 -> {
+                    emptyWrites++
+                    if (emptyWrites > 200) return false
+                    try {
+                        Thread.sleep(5L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return false
+                    }
+                }
+                else -> return false
+            }
         }
+        return true
     }
 
     fun applySpeedLocked(speed: Float) {

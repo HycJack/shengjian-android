@@ -239,7 +239,11 @@ class ModelDownloadManager(
                 client.newCall(reqBuilder.build()).execute().use { response ->
                     when {
                         response.code == 416 -> {
-                            // Already completely downloaded
+                            // Verify local .part actually matches expected size before assuming complete
+                            if (entry.sizeBytes > 0L && partialFile.length() != entry.sizeBytes) {
+                                partialFile.delete()
+                                throw IOException("HTTP 416：本地分片大小异常，已清理，请重试下载 ${entry.path}")
+                            }
                         }
                         response.code == 401 || response.code == 403 -> {
                             throw IOException("HTTP ${response.code}：此模型可能需要登录或同意 gated 许可，请在模型中心填写 ${source.labelZh} Access Token")
@@ -449,10 +453,16 @@ class ModelDownloadManager(
             }
 
             val finalDir = ModelPathSecurity.resolveSafeChild(modelsRootDir(), model.id)
-            finalDir.deleteRecursively()
-            if (!stagingDir.renameTo(finalDir)) {
-                throw IOException("无法将导入文件移入应用私有目录")
+            val backupDir = ModelPathSecurity.resolveSafeChild(stagingRootDir(), "${model.id}_import.bak")
+            backupDir.deleteRecursively()
+            if (finalDir.exists() && !finalDir.renameTo(backupDir)) {
+                throw IOException("无法备份原有模型目录，已中止覆盖")
             }
+            if (!stagingDir.renameTo(finalDir)) {
+                if (backupDir.exists()) backupDir.renameTo(finalDir)
+                throw IOException("无法将导入文件移入应用私有目录，已恢复原有模型")
+            }
+            backupDir.deleteRecursively()
 
             val record = InstalledModelRecord(
                 modelId = model.id,
