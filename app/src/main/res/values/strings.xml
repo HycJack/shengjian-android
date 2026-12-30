@@ -1,0 +1,48 @@
+<resources>
+    <string name="app_name">声间</string>
+    <string name="nav_coach">对话</string>
+    <string name="nav_history">回看</string>
+    <string name="nav_settings">设置</string>
+    <string name="nav_model_center">模型中心</string>
+
+    <string name="status_model_missing">模型未安装</string>
+    <string name="status_permission_required">需要麦克风权限</string>
+    <string name="status_downloading">下载中</string>
+    <string name="status_loading_model">加载模型中</string>
+    <string name="status_idle">待机</string>
+    <string name="status_listening">正在听你说</string>
+    <string name="status_thinking">思考中</string>
+    <string name="status_generating">生成中</string>
+    <string name="status_speaking">朗读中</string>
+    <string name="status_interrupted">已打断</string>
+    <string name="status_unclear">没听清，请再说一次</string>
+    <string name="status_model_unavailable">模型不可用</string>
+    <string name="status_network_error">网络错误</string>
+    <string name="status_muted">已静音</string>
+    <string name="status_no_reply">本轮只听不回复</string>
+
+    <string name="action_start_voice">开始连续对话</string>
+    <string name="action_stop_voice">停止会话</string>
+    <string name="action_interrupt">打断</string>
+    <string name="action_send">发送</string>
+    <string name="action_mute">静音</string>
+    <string name="action_unmute">恢复朗读</string>
+    <string name="action_open_model_center">前往模型中心</string>
+    <string name="action_grant_mic">授权麦克风</string>
+    <string name="action_clear">清除</string>
+    <string name="action_confirm">确认</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_retry">重试</string>
+    <string name="action_pause">暂停</string>
+    <string name="action_resume">继续</string>
+    <string name="action_delete">删除</string>
+    <string name="action_import_local">导入本地文件夹</string>
+    <string name="action_probe_sources">检测连通性</string>
+    <string name="action_fetch_models">从 /models 拉取</string>
+    <string name="action_test_connection">测试连接</string>
+    <string name="action_new_session">新建会话</string>
+    <string name="action_clear_history">清空历史</string>
+
+    <string name="privacy_summary">音频仅在设备本地处理（安装本地模型后生效），不会上传录音；对话文字会发送至你配置的 OpenAI 兼容接口。</string>
+    <string name="history_toggle_off_note">默认关闭，仅保存在当前内存。关闭开关不会自动删除已有历史记录。</string>
+</resources>
