@@ -2,49 +2,57 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Warm ivory paper palette directly inspired by shengjian-live2d (room.css)
-val SjPaper = Color(0xFFFAF9F6)
-val SjSurface = Color(0xFFFFFFFF)
-val SjSurfaceMuted = Color(0xFFF7F6F3)
-val SjComposerBg = Color(0xFFFAF9F7)
-val SjWarmWash = Color(0xFFFFF4E8)
-val SjLine = Color(0xFFEAE7E0)
-val SjLineSoft = Color(0xFFF0EEE9)
-val SjChipBorder = Color(0xFFE6E3DC)
-val SjInk = Color(0xFF292825)
-val SjSub = Color(0xFF716F69)
-val SjMuted = Color(0xFF837E77)
+// Joyful, warm kid-friendly storybook candy palette (high readability & soft contrast)
+val PaperBg = Color(0xFFFFF9EE)
+val PaperSurface = Color(0xFFFFFFFF)
+val PaperElevated = Color(0xFFFFF1D9)
+val PaperBorder = Color(0xFFF0E2C8)
+val PaperBorderSoft = Color(0xFFF7ECD9)
 
-val SjAccent = Color(0xFFE9592F)
-val SjAccentLight = Color(0xFFF77340)
-val SjAccentDark = Color(0xFFE8532B)
-val SjAccentPressed = Color(0xFFD34B20)
-val SjBrandBg = Color(0xFFED6338)
-val SjTint = Color(0xFFFFF0E6)
-val SjTintBorder = Color(0xFFF5DCCA)
-val SjNoticeBg = Color(0xFFFFF4EB)
-val SjNoticeInk = Color(0xFFA34520)
-val SjActionBg = Color(0xFFFFEDE1)
-val SjActionInk = Color(0xFFBA441F)
-val SjStopDark = Color(0xFF34302D)
-val SjDisabledBtn = Color(0xFFDCD8D1)
+val InkPrimary = Color(0xFF2E2438)
+val InkSecondary = Color(0xFF6F6379)
+val InkMuted = Color(0xFFA095AA)
 
-val SjOnline = Color(0xFF389E72)
-val SjOnlineSoft = Color(0xFFEEF4F1)
-val SjOnlineDeep = Color(0xFF2E8170)
-val SjConnecting = Color(0xFFCF8B2F)
-val SjOffline = Color(0xFFDC5233)
+// Playful candy accents (with darker 3D toy-button lip colors)
+val Mango = Color(0xFFFF7A2F)
+val MangoLip = Color(0xFFD95A16)
+val MangoSoft = Color(0xFFFFEDE1)
 
-// Dark mode warm espresso variant (cohesive with room.css palette)
-val DarkObsidian = Color(0xFF171614)
-val DarkSlate = Color(0xFF211F1C)
-val DarkSurfaceHigh = Color(0xFF2B2824)
-val DarkOutline = Color(0xFF3E3933)
-val DarkInk = Color(0xFFF5F2EC)
-val DarkMutedInk = Color(0xFFB5AEA3)
-val DarkCoral = Color(0xFFF2734D)
-val DarkCoralSoft = Color(0xFF3A221A)
-val DarkSage = Color(0xFF56B38E)
-val DarkSageSoft = Color(0xFF183028)
-val DarkAmber = Color(0xFFE5A44C)
-val DarkAmberSoft = Color(0xFF362815)
+val SkyBlue = Color(0xFF3498FF)
+val SkyBlueLip = Color(0xFF1A73CC)
+val SkyBlueSoft = Color(0xFFE5F2FF)
+
+val Mint = Color(0xFF26BE78)
+val MintLip = Color(0xFF19955B)
+val MintSoft = Color(0xFFE2F8EE)
+
+val Berry = Color(0xFFFF4D62)
+val BerryLip = Color(0xFFD42F44)
+val BerrySoft = Color(0xFFFFE7EA)
+
+val Sunny = Color(0xFFFFC42E)
+val SunnyLip = Color(0xFFD99E10)
+val SunnySoft = Color(0xFFFFF5D6)
+
+val Grape = Color(0xFF7B61FF)
+val GrapeSoft = Color(0xFFEEE9FF)
+
+// Compatibility aliases for existing theater/components
+val Terracotta = Mango
+val TerracottaLight = Color(0xFFFF9657)
+val TerracottaSoft = MangoSoft
+val Sage = Mint
+val SageSoft = MintSoft
+val AmberSoft = SunnySoft
+val AmberInk = Color(0xFF9C6700)
+val Cobalt = SkyBlue
+val CobaltSoft = SkyBlueSoft
+val RecordRed = Berry
+val RecordRedSoft = BerrySoft
+
+// Cozy starry night theater surfaces
+val TheaterBg = Color(0xFF1B1624)
+val TheaterSurface = Color(0xFF2A2236)
+val TheaterBorder = Color(0xFF403452)
+val TheaterInk = Color(0xFFFFFAF2)
+val TheaterInkMuted = Color(0xFFC3B8D1)

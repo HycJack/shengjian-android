@@ -1,6 +1,6 @@
 {
-  "name": "声间",
-  "description": "Android 本地语音英语口语陪练：支持 HuggingFace/ModelScope 模型中心、本地流式 ASR/TTS 与 OpenAI 兼容对话接口。",
+  "name": "绘声",
+  "description": "情景英语短文逐句配音与口语练习应用：分句录音、反复试听、单句覆盖重录，并拼接全部录音生成音画同步配音成片预览。",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -1,72 +1,81 @@
 package com.example
 
 import android.content.Context
-import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.data.HistoryDatabase
-import com.example.data.HistoryRepository
-import com.example.models.ModelCatalogValidator
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
+import com.example.dub.RecordingRepository
+import com.example.dub.ReferenceTtsPlayer
+import com.example.dub.WavCodec
+import com.example.story.StoryArtTheme
+import com.example.story.StoryCatalog
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36]) // Keep pinned to 36; Robolectric 4.16.1 does not support API 37
 class ExampleRobolectricTest {
 
     @Test
-    fun `app name and catalog asset load cleanly`() {
+    fun appResourcesAndStoryDrawablesResolveCleanly() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals("声间", context.getString(R.string.app_name))
-        val raw = context.assets.open("model_catalog.json").bufferedReader().use { it.readText() }
-        val models = ModelCatalogValidator.parseCatalogJson(raw)
-        assertTrue(models.any { it.id == "sherpa-zipformer-small-bilingual-zh-en" })
-        assertTrue(models.any { it.id == "sherpa-zipformer-large-bilingual-zh-en" })
-        assertTrue(models.any { it.id == "neutts-mini-1" })
-        models.forEach { model ->
-            val errors = ModelCatalogValidator.validateDescriptor(model)
-            assertTrue("Catalog errors for ${model.id}: $errors", errors.isEmpty())
+        assertEquals("绘声", context.getString(R.string.app_name))
+        assertEquals(64, StoryCatalog.stories.size)
+        var assetCount = 0
+        StoryCatalog.stories.forEach { story ->
+            if (story.coverArtTheme == StoryArtTheme.NONE) {
+                assertNotNull("Cover missing for ${story.id}", context.getDrawable(story.coverRes))
+            }
+            story.sentences.forEach { sentence ->
+                if (sentence.artTheme == StoryArtTheme.NONE) {
+                    val drawable = context.getDrawable(sentence.imageRes)
+                    assertNotNull("Drawable missing for ${story.id} sentence ${sentence.index}", drawable)
+                }
+                val assetPath = ReferenceTtsPlayer.assetPathFor(story.id, sentence.index)
+                context.assets.open(assetPath).use { stream ->
+                    val bytes = stream.readBytes()
+                    assertTrue("Bundled TTS audio too small: $assetPath (${bytes.size}B)", bytes.size > 2048)
+                    assetCount++
+                }
+            }
         }
-        val large = models.first { it.id == "sherpa-zipformer-large-bilingual-zh-en" }
-        val hfLarge = large.sources.values.first()
-        assertTrue(hfLarge.revisionPinned)
-        assertTrue(hfLarge.hasAllHashesPinned)
-        val neuTts = models.first { it.id == "neutts-mini-1" }
-        assertEquals(listOf("mei", "wei", "hao", "amelia", "oscar"), neuTts.voices.map { it.id })
-        assertTrue(neuTts.voices.none { it.verified })
+        assertEquals(353, assetCount)
     }
 
     @Test
-    fun `history repository respects privacy toggle and isolates configs`() = runBlocking {
+    fun recordingRepositoryWorksInAppPrivateFilesDir() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val db = Room.inMemoryDatabaseBuilder(context, HistoryDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        try {
-            val repo = HistoryRepository(db.historyDao())
-            val keyA = HistoryRepository.computeConfigKey("https://a.example/v1", "m1")
-            val keyB = HistoryRepository.computeConfigKey("https://b.example/v1", "m2")
+        val repo = RecordingRepository(File(context.filesDir, "test_dubs"))
+        val file0 = repo.sentenceFile("demo", 0)
+        WavCodec.writeWavAtomically(file0, ShortArray(3200) { 1200 })
+        val stitched = repo.stitchAll("demo", 4)
+        assertTrue(stitched.isSuccess)
+        assertEquals(200L, stitched.getOrThrow().totalDurationMs)
+    }
 
-            // Disabled toggle MUST NOT write to Room
-            repo.recordMessage(false, "s-off", "Temp", "user", "hi", "日常", "auto", keyA)
-            assertTrue(repo.observeAllSessions().first().isEmpty())
-
-            // Enabled toggle persists and isolates by configKey
-            repo.recordMessage(true, "s1", "Coffee", "user", "I want coffee", "咖啡店", "en", keyA)
-            val aRows = repo.loadIsolatedContext("s1", keyA)
-            val bRows = repo.loadIsolatedContext("s1", keyB)
-            assertEquals(1, aRows.size)
-            assertTrue(bRows.isEmpty())
-
-            repo.deleteSession("s1")
-            assertTrue(repo.observeAllSessions().first().isEmpty())
-        } finally {
-            db.close()
+    @Test
+    fun dailyChallengeStore_persistsStreakAndAudioAssetsResolve() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.dub.DailyWordCatalog.allWords.forEach { item ->
+            val assetPath = ReferenceTtsPlayer.assetPathFor(item.storyId, item.sentenceIndex)
+            context.assets.open(assetPath).use { stream ->
+                assertTrue("Missing audio for word ${item.word}: $assetPath", stream.available() > 0)
+            }
         }
+        val store = com.example.dub.DailyChallengeStore(context)
+        val day1 = java.time.LocalDate.of(2027, 1, 1)
+        val day2 = java.time.LocalDate.of(2027, 1, 2)
+        val snap1 = store.recordRoundCompleted(4, listOf("umbrella", "frog"), isDailyRound = true, today = day1)
+        assertTrue(snap1.todayCompleted)
+        assertEquals(1, snap1.streakDays)
+        assertEquals(4, snap1.todayBestCorrect)
+        assertEquals(2, snap1.masteredCount)
+
+        val snap2 = store.recordRoundCompleted(5, listOf("cake"), isDailyRound = true, today = day2)
+        assertEquals(2, snap2.streakDays)
+        assertEquals(5, snap2.todayBestCorrect)
+        assertEquals(3, snap2.masteredCount)
     }
 }

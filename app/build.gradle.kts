@@ -74,6 +74,9 @@ android {
       useLegacyPackaging = false
     }
   }
+  androidResources {
+    noCompress += listOf("m4a")
+  }
   testOptions {
     unitTests {
       isIncludeAndroidResources = true
@@ -95,14 +98,9 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
-// Only dependencies actually used by 声间 Android are enabled to keep APK lean.
+// Lean dependencies for 绘声口语配音练习 (old voice-coach deps removed on main; preserved on archive/shengjian-voice-coach).
 dependencies {
-  // Include any official arm64-v8a AARs placed locally in app/libs/ (e.g., sherpa-onnx.aar, neutts.aar)
-  implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
-
   implementation(platform(libs.androidx.compose.bom))
-  // Firebase intentionally disabled: app forbids hidden cloud AI, auth, or telemetry.
-  // implementation(platform(libs.firebase.bom))
   implementation(libs.androidx.activity.compose)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
@@ -111,35 +109,31 @@ dependencies {
   implementation(libs.androidx.compose.ui.graphics)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.core.ktx)
-  implementation(libs.androidx.datastore.preferences)
-  implementation(libs.androidx.documentfile)
-  implementation(libs.androidx.lifecycle.process)
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
-  implementation(libs.androidx.navigation.compose)
-  implementation(libs.androidx.room.ktx)
-  implementation(libs.androidx.room.runtime)
-  implementation(libs.androidx.work.runtime.ktx)
+  implementation(libs.coil.compose)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-  implementation(libs.moshi.kotlin)
-  implementation(libs.okhttp)
-  // Unused template libraries commented out:
-  // implementation(libs.converter.moshi)
-  // implementation(libs.firebase.ai)
-  // implementation(libs.firebase.appcheck.recaptcha)
-  // implementation(libs.firebase.appcheck.debug)
-  // implementation(libs.logging.interceptor) // Disabled to avoid accidental key/token logging
-  // implementation(libs.retrofit)
+
+  // Unused dependencies commented out to keep APK lean:
+  // implementation(libs.androidx.datastore.preferences)
+  // implementation(libs.androidx.documentfile)
+  // implementation(libs.androidx.lifecycle.process)
+  // implementation(libs.androidx.navigation.compose)
+  // implementation(libs.androidx.room.ktx)
+  // implementation(libs.androidx.room.runtime)
+  // implementation(libs.androidx.work.runtime.ktx)
+  // implementation(libs.moshi.kotlin)
+  // implementation(libs.okhttp)
+  // "ksp"(libs.androidx.room.compiler)
+  // "ksp"(libs.moshi.kotlin.codegen)
 
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
-  testImplementation(libs.mockwebserver)
-  testImplementation(libs.org.json)
   testImplementation(libs.robolectric)
   androidTestImplementation(platform(libs.androidx.compose.bom))
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
@@ -148,6 +142,4 @@ dependencies {
   androidTestImplementation(libs.androidx.runner)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
-  "ksp"(libs.androidx.room.compiler)
-  "ksp"(libs.moshi.kotlin.codegen)
 }

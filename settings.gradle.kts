@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "ShengJianAndroid"
+rootProject.name = "HuiSheng"
 
 include(":app")
